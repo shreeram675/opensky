@@ -147,10 +147,10 @@ Open a window with a visible Search button and type **point to the Search button
 With **Language** set to Automatic or Chinese, try **指出静音按钮** for a button named **静音**, or **指出靜音按鈕** for **靜音**. The name must match the button's accessibility label. If the local lookup fails, Ollama and Studio can return coordinates for a marker. Opensky rejects click instructions from these models for a pointing request.
 
 - **Mac** uses Accessibility. Make sure Opensky is enabled in **Privacy & Security → Accessibility**.
-- **Windows** uses the built-in Windows PowerShell and UI Automation. Primary-taskbar controls use a separate taskbar-only scan; app controls remain scoped to the foreground window. Restricted systems, elevated windows and slow applications can prevent a match.
+- **Windows** uses the built-in Windows PowerShell and UI Automation. Primary-taskbar controls use a separate taskbar-only scan and identified taskbar buttons activate through their verified UI Automation target rather than a coordinate click; app controls remain scoped to the foreground window. Restricted systems, elevated windows and slow applications can prevent a match.
 - **Linux** uses AT-SPI on X11 at normal display scaling. It needs system Python 3 with the D-Bus and Xlib modules. On Debian or Ubuntu the packages are `python3-dbus` and `python3-xlib`. Hyprland keeps the existing screenshot and pointer path.
 
-When the model targets the center of a supported button in the active window, Opensky can invoke the button directly. By default it asks for approval first. The pointer stays where you left it. Changing windows or moving a control can cancel the action. Windows taskbar clicks are rechecked against the taskbar before the pointer acts. This does not let Opensky drive an unrelated app in the background.
+When the model targets the center of a supported button in the active window, Opensky can invoke the button directly. By default it asks for approval first. The pointer stays where you left it. Changing windows or moving a control can cancel the action. Windows taskbar buttons use the same verified activation path when the desktop exposes them. This does not let Opensky drive an unrelated app in the background.
 
 ### Reviewing an action
 

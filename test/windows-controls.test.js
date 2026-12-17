@@ -127,6 +127,25 @@ test("Windows reads and rechecks taskbar controls only against the taskbar root"
   });
   check.close();
   assert.equal(await matched, true);
+
+  const press = bridge();
+  const invoked = press.adapter.press({
+    window,
+    control: { ...control, taskbar: true },
+  });
+  assert.deepEqual(press.lines.map(JSON.parse), [
+    { self: process.pid, window, x: -229, y: 68, press: true, taskbar: true },
+  ]);
+  press.send({
+    ...snapshot,
+    taskbar: true,
+    controls: [{ ...control, taskbar: true }],
+  });
+  await new Promise(setImmediate);
+  assert.deepEqual(press.lines.slice(1), ["invoke"]);
+  press.send(true);
+  press.close();
+  assert.equal(await invoked, true);
 });
 
 test("Windows compares the entire control before acknowledging a press", async () => {

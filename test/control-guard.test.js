@@ -80,7 +80,7 @@ test("only named, in-bounds controls are eligible and native identities stay pri
   assert.equal(list.length, 1);
   assert.equal(hit(list, 500, 500).target.control, button);
   assert.equal(hit([...list, ...list], 500, 500), null);
-  assert.match(hints(list), /\["button","Search",500,500\]/);
+  assert.match(hints(list), /\["button","Search",500,500,"window"\]/);
   assert.doesNotMatch(hints(list), /private-window|local-only-id|example/);
   for (const s of [
     "user@test.org",
@@ -152,28 +152,6 @@ test("local detection starts with no wait for the helper, labels are optional", 
   const { guard } = setup({
     snapshot: () => new Promise((resolve) => (release = resolve)),
   });
-  test("taskbar controls are shared only with permission and used as a click fallback", async () => {
-    const taskbarSnapshot = () => ({
-      ...view(button),
-      taskbar: true,
-    });
-    const { guard, events } = setup({
-      snapshot: () => view(),
-      taskbarSnapshot,
-    });
-    await guard.observe("before");
-    const target = await guard.before(click, noop);
-    assert.equal(target.target.taskbar, true);
-    assert.deepEqual(events, ["ask"]);
-    await guard.recheck(target, click);
-    assert.deepEqual(events, ["ask", "matches"]);
-
-    const shared = setup({
-      snapshot: () => view(),
-      taskbarSnapshot,
-    });
-    assert.match(await shared.guard.observe("before", true), /Search/);
-  });
   assert.equal(await guard.observe("before"), "");
   release(view(button));
   const hint = guard.observe("before", true);
@@ -183,6 +161,38 @@ test("local detection starts with no wait for the helper, labels are optional", 
   guard.reset();
   release(view(button));
   assert.equal(await stale, "");
+});
+test("taskbar buttons use their exact accessible identity for approved activation", async () => {
+  const taskbarSnapshot = () => ({
+    ...view(button),
+    taskbar: true,
+  });
+  const { guard, events } = setup({
+    snapshot: () => view(),
+    taskbarSnapshot,
+  });
+  await guard.observe("before");
+  const target = await guard.before(click, noop);
+  assert.deepEqual(target, { pressed: true });
+  assert.deepEqual(events, ["ask", "press"]);
+
+  const shared = setup({
+    snapshot: () => view(),
+    taskbarSnapshot,
+  });
+  const taskbarHints = await shared.guard.observe("before", true);
+  assert.match(taskbarHints, /\["button","Search",500,500,"taskbar"\]/);
+});
+test("hover descriptions do not invalidate a still-matching accessible target", async () => {
+  const { guard } = setup({
+    snapshot: () => view(button),
+    screen: ["before", "hover description"],
+  });
+  await guard.observe("before");
+  const target = await guard.before({ ...click, x: 520 }, noop);
+  assert.ok(target.target);
+  await guard.recheck(target, { ...click, x: 520 });
+  assert.equal(guard.observation.frame, "hover description");
 });
 test("exact local pointing rechecks identity and never presses a button", async () => {
   const { guard, events } = setup();

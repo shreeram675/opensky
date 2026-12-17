@@ -12,13 +12,13 @@ const safeKey =
 
 // A model cannot grant itself permission with a "confirmed" flag or a reply.
 // Unknown targets get the same review as explicitly sensitive ones.
-function centerButton(step, item) {
+function canInvokeButton(step, item) {
+  // Taskbar buttons are more reliable through UIA than a coordinate click.
   return (
     step.action === "click" &&
     item?.role === "button" &&
-    item.target?.taskbar !== true &&
-    Math.abs(step.x - item.x) <= 1 &&
-    Math.abs(step.y - item.y) <= 1
+    (item.target?.taskbar === true ||
+      (Math.abs(step.x - item.x) <= 1 && Math.abs(step.y - item.y) <= 1))
   );
 }
 function needsReview(step) {
@@ -290,7 +290,7 @@ class Guard {
     }
     await check();
     if (!item) return { frame };
-    if (centerButton(step, item)) {
+    if (canInvokeButton(step, item)) {
       // Native activation can await a slow app. Preserve takeover while it runs.
       let paused;
       const poll = setInterval(
@@ -324,8 +324,17 @@ class Guard {
   }
   async recheck({ target, frame }, step) {
     const { signal } = this;
-    if (target && !(await this.access.run("matches", target))) stale();
-    signal.throwIfAborted();
+    if (target) {
+      if (!(await this.access.run("matches", target))) stale();
+      signal.throwIfAborted();
+      const hovered = await this.read();
+      signal.throwIfAborted();
+      if (!hovered) stale();
+      // Use the post-hover view as the action baseline so tooltips are not
+      // mistaken for progress after the click.
+      if (this.observation) this.observation.frame = hovered;
+      return;
+    }
     const now = await this.read();
     signal.throwIfAborted();
     if (!this.patchMatches(frame, now, step)) stale();
