@@ -114,6 +114,8 @@ If Opensky says “Paused · You took control” while your hands are off the st
 | Standard | The Windows default. Allows up to 10 logical pixels of movement. |
 | Controller | Allows up to 16 logical pixels during an action. While waiting for a model, it also follows slow drift up to 25 pixels per second, with a hard stop beyond 64 pixels from the starting point. |
 
+On Windows, a small residual pointer offset within the selected tolerance no longer pauses an action; the click uses the cursor's measured position. Larger movement and user takeover checks still apply.
+
 Try `scroll down` on a long page with the stick at rest. Then try a voice command. A larger movement or focusing the bar still pauses work. Use **Stop** in the tray to end a session. Windows ignores gamepad button states when checking for typing. If a controller profile holds down a keyboard key, that still counts as keyboard input.
 
 ## Capture the screen

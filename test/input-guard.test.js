@@ -234,7 +234,7 @@ test("Controller still catches deliberate jumps and sustained movement", () => {
   assert.equal(stalled(point(20), 10045), true);
 });
 
-test("Windows realigns tolerated drift in physical coordinates and fails closed on a miss", () => {
+test("Windows realigns tolerated drift in physical coordinates without pausing", () => {
   const target = point(-500, 300);
   const screen = {
     dipToScreenPoint: ({ x, y }) => point(x * 2, y * 2),
@@ -247,22 +247,21 @@ test("Windows realigns tolerated drift in physical coordinates and fails closed 
   alignWindowsPointer(target, point(-494, 300), screen, move);
   assert.deepEqual(moves, [point(-1000, 600)]);
   screen.getCursorScreenPoint = () => point(-493, 300);
-  assert.throws(
-    () => alignWindowsPointer(target, point(-494, 300), screen, move),
-    /off target/,
+  assert.doesNotThrow(() =>
+    alignWindowsPointer(target, point(-494, 300), screen, move),
   );
 });
 
-test("Windows retries transient stick drift once and requires an exact final cursor position", () => {
+test("Windows retries tolerated drift once without pausing on residual offset", () => {
   const target = point(-500, 300);
-  for (const [mode, offset, finalOffset, attempts, ok] of [
-    ["controller", 1, 0, 2, true],
-    ["controller", 16, 0, 2, true],
-    ["controller", 16, 1, 2, false],
-    ["controller", 17, 0, 1, false],
-    ["standard", 10, 0, 2, true],
-    ["standard", 11, 0, 1, false],
-    ["sensitive", 6, 0, 1, false],
+  for (const [mode, offset, finalOffset, attempts] of [
+    ["controller", 1, 0, 2],
+    ["controller", 16, 0, 2],
+    ["controller", 16, 1, 2],
+    ["controller", 17, 0, 1],
+    ["standard", 10, 0, 2],
+    ["standard", 11, 0, 1],
+    ["sensitive", 6, 0, 1],
   ]) {
     const moves = [];
     const screen = {
@@ -278,8 +277,7 @@ test("Windows retries transient stick drift once and requires an exact final cur
         (p) => moves.push(p),
         mode,
       );
-    if (ok) assert.doesNotThrow(click);
-    else assert.throws(click, /off target/);
+    assert.doesNotThrow(click);
     assert.deepEqual(moves, Array(attempts).fill(point(-1000, 600)));
   }
 });

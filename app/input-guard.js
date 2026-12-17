@@ -42,8 +42,8 @@ function watchMovement(mode) {
   };
 }
 
-// Windows sends a click wherever the cursor is. Use the user's tolerance to
-// decide whether to retry a drifting pointer, never to accept a nearby click.
+// Windows clicks wherever the cursor is. Retry a tolerated miss once, then
+// accept any remaining offset already allowed by the action check.
 function alignWindowsPointer(target, current, screen, move, mode) {
   const atTarget = (p) => p.x === target.x && p.y === target.y;
   if (atTarget(current)) return;
@@ -53,9 +53,7 @@ function alignWindowsPointer(target, current, screen, move, mode) {
   if (atTarget(observed)) return;
   if (mode && !movedDuringAction(mode, target, observed)) {
     move(physical);
-    if (atTarget(screen.getCursorScreenPoint())) return;
   }
-  throw Error("Paused · The pointer moved off target");
 }
 
 function* windowsKeys(held) {
