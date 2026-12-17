@@ -234,6 +234,28 @@ svg {
 #whisperHelp {
   flex-basis: 100%;
 }
+#taskChoice {
+  flex-basis: 100%;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+#taskChoice p {
+  margin: 4px 0 8px;
+}
+#taskChoiceActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+#taskChoiceActions button {
+  background: var(--line);
+  color: var(--ink);
+}
+#taskChoiceActions [data-task-choice="switch"] {
+  background: var(--blue);
+  color: white;
+}
 #whisperHelp button {
   color: var(--blue);
 }

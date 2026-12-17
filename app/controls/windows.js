@@ -32,6 +32,7 @@ using System.Windows.Automation;
 public sealed class ControlInfo {
   public string id, role, name;
   public double x, y, width, height;
+  public bool taskbar;
 
   public bool Same(ControlInfo other) {
     return other != null && id == other.id && role == other.role && name == other.name &&
@@ -41,6 +42,7 @@ public sealed class ControlInfo {
 
 public sealed class ActiveWindow {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindow(string className, string windowName);
   [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
@@ -51,6 +53,8 @@ public sealed class ActiveWindow {
   struct Pixel { public int x, y; }
 
   public string window;
+  public double x, y, width, height;
+  public bool taskbar;
   public List<ControlInfo> controls = new List<ControlInfo>();
   readonly IntPtr handle;
   readonly int owner, self;
@@ -70,17 +74,25 @@ public sealed class ActiveWindow {
     }
   }
 
-  public ActiveWindow(int self) {
+  public ActiveWindow(int self, bool taskbar) {
     this.self = self;
+    this.taskbar = taskbar;
     // PER_MONITOR_AWARE_V2 keeps the native hit test in UIA physical pixels.
     if (SetThreadDpiAwarenessContext(new IntPtr(-4)) == IntPtr.Zero)
       throw new InvalidOperationException();
-    handle = GetForegroundWindow();
+    handle = taskbar ? FindWindow("Shell_TrayWnd", null) : GetForegroundWindow();
     GetWindowThreadProcessId(handle, out owner);
     if (self <= 0 || owner == self || owner <= 0 || !Active()) throw new InvalidOperationException();
     root = AutomationElement.FromHandle(handle);
     if (root.Current.ProcessId == self || root.Current.IsPassword || root.Current.IsOffscreen)
       throw new InvalidOperationException();
+    var box = root.Current.BoundingRectangle;
+    if (!box.IsEmpty) {
+      x = box.X;
+      y = box.Y;
+      width = box.Width;
+      height = box.Height;
+    }
     using (var app = Process.GetProcessById(owner))
       window = Identity(root, owner + ":" + app.StartTime.Ticks + ":" + handle);
     cache.Add(AutomationElement.ControlTypeProperty);
@@ -93,9 +105,12 @@ public sealed class ActiveWindow {
 
   public bool Active() {
     int pid;
-    return handle != IntPtr.Zero && GetForegroundWindow() == handle &&
+    return handle != IntPtr.Zero &&
+      (!taskbar || FindWindow("Shell_TrayWnd", null) == handle) &&
+      (taskbar || GetForegroundWindow() == handle) &&
       GetWindowThreadProcessId(handle, out pid) != 0 && pid == owner &&
-      IsWindowVisible(handle) && IsWindowEnabled(handle) && !IsIconic(handle);
+      IsWindowVisible(handle) && IsWindowEnabled(handle) &&
+      (taskbar || !IsIconic(handle));
   }
 
   bool Allowed(AutomationElement element) {
@@ -103,7 +118,7 @@ public sealed class ActiveWindow {
     var type = info.ControlType;
     return info.ProcessId > 0 && info.ProcessId != self && info.IsEnabled && !info.IsPassword && !info.IsOffscreen &&
       type != ControlType.Edit && type != ControlType.ComboBox && type != ControlType.Spinner &&
-      type != ControlType.Window;
+      (taskbar || type != ControlType.Window);
   }
 
   static string Role(ControlType type) {
@@ -145,7 +160,7 @@ public sealed class ActiveWindow {
     if (String.IsNullOrWhiteSpace(name) || name.Length > 96) return null;
     return new ControlInfo {
       id = Identity(element, info.ProcessId.ToString()), role = role, name = name,
-      x = box.X, y = box.Y, width = box.Width, height = box.Height
+      x = box.X, y = box.Y, width = box.Width, height = box.Height, taskbar = taskbar
     };
   }
 
@@ -206,11 +221,11 @@ public sealed class ActiveWindow {
 $line = [Console]::ReadLine()
 if ($null -eq $line) { exit 0 }
 $request = ConvertFrom-Json -InputObject $line
-$view = [ActiveWindow]::new($request.self)
+$view = [ActiveWindow]::new($request.self, $request.taskbar -eq $true)
 if ($request.window) {
   if ($request.window -cne $view.window) { exit 1 }
   $view.Probe($request.x, $request.y)
-} else {
+} elseif (!$request.bounds) {
   $view.Walk()
 }
 if (!$view.Active()) { exit 1 }
@@ -246,7 +261,9 @@ function item(value) {
     height < 1
   )
     return null;
-  return { id, name, role, x, y, width, height };
+  const control = { id, name, role, x, y, width, height };
+  if (value.taskbar === true) control.taskbar = true;
+  return control;
 }
 
 function snapshotData(value) {
@@ -258,7 +275,25 @@ function snapshotData(value) {
     return null;
   const controls = value.controls.map(item).filter(Boolean);
   if (new Set(controls.map((c) => c.id)).size !== controls.length) return null;
-  return { window: value.window, controls };
+  return {
+    window: value.window,
+    controls,
+    ...(value.taskbar === true ? { taskbar: true } : {}),
+  };
+}
+
+function windowBoundsData(value) {
+  const { window, x, y, width, height } = value ?? {};
+  if (
+    !token(window) ||
+    ![x, y, width, height].every(
+      (n) => Number.isFinite(n) && Math.abs(n) <= 1_000_000,
+    ) ||
+    width < 1 ||
+    height < 1
+  )
+    return null;
+  return { window, bounds: { x, y, width, height } };
 }
 
 function sameTarget(reply, window, expected) {
@@ -309,17 +344,22 @@ function openHelper(start) {
 function createAdapter(start = process.platform === "win32" && spawn) {
   function run(method, options) {
     const { window, control, signal, check } = options ?? {};
-    const reading = method === "snapshot",
+    const boundsOnly = method === "bounds",
+      taskbarOnly = method === "taskbar",
+      reading = method === "snapshot" || boundsOnly || taskbarOnly,
       press = method === "press";
     const failure = reading ? null : false;
     if (!start || signal?.aborted) return Promise.resolve(failure);
     const request = { self: process.pid };
+    if (boundsOnly) request.bounds = true;
+    if (taskbarOnly) request.taskbar = true;
     let expected;
     if (!reading) {
       expected = item(control);
       if (!token(window) || !expected || (press && expected.role !== "button"))
         return Promise.resolve(false);
       request.window = window;
+      if (expected.taskbar) request.taskbar = true;
       request.x = Math.floor(expected.x + expected.width / 2);
       request.y = Math.floor(expected.y + expected.height / 2);
       request.press = press;
@@ -366,7 +406,10 @@ function createAdapter(start = process.platform === "win32" && spawn) {
           try {
             const reply = JSON.parse(buffer);
             buffer = "";
-            if (reading) return (result = snapshotData(reply));
+            if (reading)
+              return (result = boundsOnly
+                ? windowBoundsData(reply)
+                : snapshotData(reply));
             if (confirmed) return (result = reply === true);
             if (signal?.aborted || !sameTarget(reply, window, expected))
               return cancel();
@@ -396,6 +439,8 @@ function createAdapter(start = process.platform === "win32" && spawn) {
   }
   return {
     snapshot: (options) => run("snapshot", options),
+    taskbar: (options) => run("taskbar", options),
+    bounds: (options) => run("bounds", options),
     matches: (options) => run("matches", options),
     press: (options) => run("press", options),
   };

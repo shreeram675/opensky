@@ -9,11 +9,36 @@ const {
 
 // Compare the same patch of the proposed and current view. This catches a
 // moving target even when the app offers no usable accessibility metadata.
-function region(frame, step, marker) {
+function region(frame, step, marker, windowRegion) {
   const image = nativeImage.createFromDataURL(frame);
   const { width, height } = image.getSize();
   if (!width || !height) throw Error("Cannot check the current screen.");
-  if (!step.action.includes("click")) return image;
+  if (!step.action.includes("click")) {
+    if (!windowRegion || !["press", "type"].includes(step.action)) return image;
+    const x = Math.max(
+      0,
+      Math.min(width - 1, Math.floor((windowRegion.x * width) / 1000)),
+    );
+    const y = Math.max(
+      0,
+      Math.min(height - 1, Math.floor((windowRegion.y * height) / 1000)),
+    );
+    const right = Math.max(
+      x + 1,
+      Math.min(
+        width,
+        Math.ceil(((windowRegion.x + windowRegion.width) * width) / 1000),
+      ),
+    );
+    const bottom = Math.max(
+      y + 1,
+      Math.min(
+        height,
+        Math.ceil(((windowRegion.y + windowRegion.height) * height) / 1000),
+      ),
+    );
+    return image.crop({ x, y, width: right - x, height: bottom - y });
+  }
   const w = Math.min(240, width),
     h = Math.min(108, height);
   const x = Math.min(
@@ -30,11 +55,11 @@ function region(frame, step, marker) {
   }
   return image.crop({ x, y, width: w, height: h });
 }
-function patchMatches(old, current, step) {
+function patchMatches(old, current, step, windowRegion) {
   if (!old || !current) return false;
   if (old === current) return !nativeImage.createFromDataURL(old).isEmpty();
-  const a = region(old, step),
-    b = region(current, step);
+  const a = region(old, step, null, windowRegion),
+    b = region(current, step, null, windowRegion);
   const size = a.getSize(),
     other = b.getSize();
   if (size.width !== other.width || size.height !== other.height) return false;

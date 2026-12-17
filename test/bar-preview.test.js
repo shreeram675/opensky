@@ -22,6 +22,7 @@ function loadBar(options = {}) {
       scrollHeight: 0,
       clientHeight: 0,
       scrollTop: 0,
+      querySelectorAll: () => [],
       classList: {
         toggle(name, on) {
           if (on) classes.add(name);
@@ -44,6 +45,10 @@ function loadBar(options = {}) {
     "identity",
     "approval",
     "response",
+    "taskChoice",
+    "taskChoiceTitle",
+    "taskChoiceRequest",
+    "taskChoiceActions",
     "dismiss",
     "command",
     "settings",
@@ -56,6 +61,7 @@ function loadBar(options = {}) {
           "identity",
           "approval",
           "response",
+          "taskChoice",
           "stop",
           "settings",
         ].includes(id),
@@ -93,6 +99,11 @@ function loadBar(options = {}) {
   }
   const sandbox = {
     document,
+    getComputedStyle: () => ({
+      marginTop: "0px",
+      marginBottom: "0px",
+      maxHeight: "1000px",
+    }),
     ResizeObserver: class {
       observe() {}
     },
@@ -172,6 +183,20 @@ test("the approval notice survives voice updates and clears on dismissal or Stop
   await ui("review", true);
   await ui("reset");
   assert.equal(approval.hidden, true);
+});
+
+test("the task choice appears in the response area and clears after selection", async () => {
+  const { elements, ui } = loadBar();
+  await ui("taskChoice", { request: "open calculator" });
+  assert.equal(elements.get("taskChoice").hidden, false);
+  assert.equal(
+    elements.get("taskChoiceRequest").textContent,
+    "open calculator",
+  );
+  assert.equal(elements.get("response").hidden, false);
+  await ui("taskChoiceResolved");
+  assert.equal(elements.get("taskChoice").hidden, true);
+  assert.equal(elements.get("response").hidden, true);
 });
 
 test("spoken preview stays out of the input draft and submitting it ends voice", async () => {

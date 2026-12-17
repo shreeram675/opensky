@@ -193,8 +193,9 @@ const shared = () => {
   return display;
 };
 const apiKey = () => readKey(provider(), config, safeStorage, providerEnv);
+const guardAccess = platformAccess();
 const guard = new Guard({
-  access: platformAccess(),
+  access: guardAccess,
   bounds: () => {
     if (
       compositor ||
@@ -208,6 +209,8 @@ const guard = new Guard({
       ? display.bounds
       : screen.dipToScreenRect(null, display.bounds);
   },
+  windowBounds:
+    process.platform === "win32" ? () => guardAccess.run("bounds") : null,
   showLabel: mark,
   read: () => media("frame"),
   approve: async (proposal) => {
@@ -713,7 +716,8 @@ async function execute(steps, localOnly, resolveStep) {
   const bounds = compositor ? await driver.monitor() : primary().bounds;
   const mode = pointerMode(config.pointerMode);
   let last = await cursor(),
-    result = "";
+    result = "",
+    parkedForTarget = false;
   const check = async (reviewed = false) => {
     if (token !== epoch) throw Error("Cancelled");
     const current = await cursor();
@@ -823,6 +827,14 @@ async function execute(steps, localOnly, resolveStep) {
           bounds.y +
           Math.min(bounds.height - 1, Math.round((s.y * bounds.height) / 1000)),
       };
+      if (pointerInput) {
+        if (visibility.avoid(p)) observed = await check();
+        else if (visibility.park(p)) {
+          parkedForTarget = true;
+          await delay(35);
+          observed = await check();
+        }
+      }
       const start = last;
       const frames = config.slow ? 16 : 1;
       for (let i = 1; i <= frames; i++) {
@@ -844,9 +856,13 @@ async function execute(steps, localOnly, resolveStep) {
         observed = await check();
     }
     if (pointerInput) {
-      if (visibility.park(last)) {
-        await delay(35);
-        observed = await check();
+      if (s.x == null) {
+        if (visibility.avoid(last)) observed = await check();
+        else if (visibility.park(last)) {
+          parkedForTarget = true;
+          await delay(35);
+          observed = await check();
+        }
       }
       if (process.platform === "win32")
         alignWindowsPointer(last, observed, screen, driver.move, mode);
@@ -863,10 +879,18 @@ async function execute(steps, localOnly, resolveStep) {
         a === "right_click" ? "right" : "left",
         a === "double_click" ? 2 : 1,
       );
+      if (parkedForTarget) {
+        visibility.restore();
+        parkedForTarget = false;
+      }
     }
     if (a === "scroll") {
       await check();
       await driver.scroll(s.dy);
+      if (parkedForTarget) {
+        visibility.restore();
+        parkedForTarget = false;
+      }
     }
     if (a === "press") {
       // Otherwise our global stop shortcut intercepts Escape before it
@@ -957,15 +981,7 @@ function connect() {
     deepseek: DeepSeek,
     custom: CustomGateway,
   }[mode];
-  let settled;
-  function prepare() {
-    if (!reviewing() && visibility.park()) {
-      tray.setToolTip(voice ? listeningTip() : tr("Opensky · Working"));
-      settled = delay(55);
-    }
-  }
   return (live = new Client(key, {
-    prepare,
     tr,
     provider: mode,
     model: modelSettings(config, providerEnv)[mode],
@@ -986,6 +1002,8 @@ function connect() {
       guard.observe(frame, share && config.shareControls === true),
     point: (text) => guard.point(text, config.language),
     partial: (text) => ui("partial", text),
+    askTaskChoice: ({ request }) => ui("taskChoice", { request }),
+    taskChoiceResolved: () => ui("taskChoiceResolved"),
     numbers: (text) => {
       const command = numberCommand(text, numbers.active, config.language);
       if (command !== undefined) return navigate(command);
@@ -1014,8 +1032,6 @@ function connect() {
     frame: async (background = false) => {
       const token = epoch;
       // Keep the sharing indicator and Stop button visible between commands.
-      if (background !== true) prepare();
-      await settled;
       if (token !== epoch || reviewing()) return "";
       const count = reviewCount();
       const frame =
@@ -1084,6 +1100,10 @@ ipcMain.on("resize", (event, height, settings) => {
   position(height);
 });
 ipcMain.on("stop", () => stop());
+ipcMain.on("taskChoice", (event, choice) => {
+  if (event.sender !== bar?.webContents) return;
+  live?.resolveTaskChoice?.(choice);
+});
 ipcMain.on("quit", (event) => {
   if (event.sender === bar?.webContents) app.quit();
 });
@@ -1291,6 +1311,7 @@ async function waitInputRelease(token) {
 ipcMain.on("command", async (event, input) => {
   if (!input.trim()) return;
   if (waylandOnly) return waylandCommand(event, input);
+  if (busy && voice && live?.requestTaskChoice?.(input.trim())) return;
   const command = numberCommand(input, numbers.active, config.language);
   if (command === undefined) numbers.clear();
   const step =
@@ -1384,6 +1405,8 @@ function windowFor(file, options) {
     },
     ...options,
   });
+  if (file === "bar" && process.platform === "win32")
+    win.setContentProtection(true);
   win.setAlwaysOnTop(true, "floating");
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -1493,7 +1516,10 @@ else
       ...compact,
       ...(mac ? { type: "panel" } : type),
     });
-    visibility = new Visibility(bar);
+    visibility = new Visibility(
+      bar,
+      (point) => screen.getDisplayNearestPoint(point).workArea,
+    );
     if (waylandOnly)
       bar.on("blur", () => {
         previous = undefined;

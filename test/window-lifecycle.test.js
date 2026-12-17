@@ -7,6 +7,7 @@ function fakeWindow() {
   let destroyed = false;
   let visible = true;
   let focused = false;
+  let bounds = { x: 0, y: 0, width: 480, height: 94 };
   const assertAlive = () => {
     if (destroyed) throw new TypeError("Object has been destroyed");
   };
@@ -22,7 +23,11 @@ function fakeWindow() {
     },
     getBounds: () => {
       assertAlive();
-      return { x: 0, y: 0, width: 480, height: 94 };
+      return bounds;
+    },
+    setBounds: (value) => {
+      assertAlive();
+      bounds = value;
     },
     hide: () => {
       assertAlive();
@@ -40,6 +45,27 @@ function fakeWindow() {
     },
   };
 }
+
+test("the visible control bar moves out of the way of a pointer target", () => {
+  const win = fakeWindow();
+  const visibility = new Visibility(win, () => ({
+    x: 0,
+    y: 0,
+    width: 1200,
+    height: 800,
+  }));
+  assert(visibility.avoid({ x: 20, y: 20 }));
+  assert(win.isVisible());
+  const bounds = win.getBounds();
+  assert(bounds.x > 0);
+  assert(bounds.y >= 0);
+  assert(
+    20 < bounds.x ||
+      20 >= bounds.x + bounds.width ||
+      20 < bounds.y ||
+      20 >= bounds.y + bounds.height,
+  );
+});
 
 test("Windows first paint after voice startup keeps the target focused", () => {
   const win = fakeWindow();

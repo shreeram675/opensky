@@ -80,6 +80,55 @@ test("Windows returns only visible control metadata and filters sensitive labels
   assert.deepEqual(await result, snapshot);
 });
 
+test("Windows can read active-window bounds without enumerating controls", async () => {
+  const child = bridge();
+  const result = child.adapter.bounds();
+  assert.deepEqual(child.lines.map(JSON.parse), [
+    { self: process.pid, bounds: true },
+  ]);
+  child.send({ window, x: 10, y: 20, width: 800, height: 600 });
+  child.close();
+  assert.deepEqual(await result, {
+    window,
+    bounds: { x: 10, y: 20, width: 800, height: 600 },
+  });
+});
+
+test("Windows reads and rechecks taskbar controls only against the taskbar root", async () => {
+  const child = bridge();
+  const result = child.adapter.taskbar();
+  assert.deepEqual(child.lines.map(JSON.parse), [
+    { self: process.pid, taskbar: true },
+  ]);
+  child.send({
+    ...snapshot,
+    taskbar: true,
+    controls: [{ ...control, taskbar: true }],
+  });
+  child.close();
+  assert.deepEqual(await result, {
+    window,
+    controls: [{ ...control, taskbar: true }],
+    taskbar: true,
+  });
+
+  const check = bridge();
+  const matched = check.adapter.matches({
+    window,
+    control: { ...control, taskbar: true },
+  });
+  assert.deepEqual(check.lines.map(JSON.parse), [
+    { self: process.pid, window, x: -229, y: 68, press: false, taskbar: true },
+  ]);
+  check.send({
+    ...snapshot,
+    taskbar: true,
+    controls: [{ ...control, taskbar: true }],
+  });
+  check.close();
+  assert.equal(await matched, true);
+});
+
 test("Windows compares the entire control before acknowledging a press", async () => {
   for (const method of ["matches", "press"]) {
     const child = bridge();
@@ -221,7 +270,8 @@ test(
     const { file, args, options } = child.command;
     const line = child.lines[0];
     const source = args.at(-1);
-    const firstDesktopCall = "$view = [ActiveWindow]::new($request.self)";
+    const firstDesktopCall =
+      "$view = [ActiveWindow]::new($request.self, $request.taskbar -eq $true)";
     assert.ok(source.includes(firstDesktopCall));
     const probe = source
       .replace(

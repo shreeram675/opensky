@@ -63,6 +63,21 @@
       <section id="response" hidden>
         <div role="status" id="answer" dir="auto"></div>
         <button id="dismiss" title="Dismiss">×</button>
+        <div id="taskChoice" hidden aria-live="polite">
+          <strong id="taskChoiceTitle"></strong>
+          <p id="taskChoiceRequest"></p>
+          <div id="taskChoiceActions">
+            <button type="button" data-task-choice="switch">
+              Stop current and switch
+            </button>
+            <button type="button" data-task-choice="queue">
+              Queue after current task
+            </button>
+            <button type="button" data-task-choice="ignore">
+              Ignore and continue
+            </button>
+          </div>
+        </div>
         <div id="whisperHelp" hidden>
           <button type="button" id="whisperGuide">Local setup guide ↗</button>
           <button type="button" id="whisperCheck">Refresh</button>

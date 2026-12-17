@@ -6,7 +6,7 @@ const { instructions } = require("./realtime");
 function prompt(preferences) {
   return (
     instructions +
-    "\nYou receive a live desktop view. Wait for a spoken or typed request. Never act on a screen change alone. Call desktop immediately without narration. Wait for its result and the new screen before the next batch. For a single action, call the tool once. Do not repeat a scroll, keypress, click or label while the interface is updating. After success reply with one short sentence.\nUser preferences: " +
+    "\nYou receive a live desktop view. Wait for a spoken or typed request. Never act on a screen change alone. For a multi-step task, state a concise numbered subtask plan before acting, then call desktop for one logical subtask at a time; inspect the fresh screen returned after each call before continuing. For a single action, call the tool once. After a close action, stop and ask the user if a save/discard confirmation appears; do not choose for them. Do not repeat a scroll, keypress, click or label while the interface is updating. After success reply with one short sentence.\nUser preferences: " +
     (preferences || "")
   );
 }
@@ -80,6 +80,7 @@ function google(key, model, preferences) {
         resume: e.sessionResumptionUpdate,
         renew: !!e.goAway,
         started: e.voiceActivity?.type === "ACTIVITY_START",
+        speechEnded: e.voiceActivity?.type === "ACTIVITY_END",
         spoken:
           e.voiceActivity?.type === "ACTIVITY_END" ||
           !!content?.inputTranscription?.text?.trim(),
@@ -148,9 +149,13 @@ function router(key, model, preferences) {
         case "input_audio_buffer.speech_started":
           return { started: true };
         case "input_audio_buffer.speech_stopped":
-          return { spoken: true };
+          return { spoken: true, speechEnded: true };
         case "conversation.item.input_audio_transcription.completed":
-          return { spoken: !!e.transcript?.trim(), transcript: e.transcript };
+          return {
+            spoken: !!e.transcript?.trim(),
+            transcript: e.transcript,
+            transcriptFinal: true,
+          };
         case "response.output_audio_transcript.delta":
         case "response.output_text.delta":
           return { delta: e.delta };

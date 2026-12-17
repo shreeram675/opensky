@@ -54,10 +54,12 @@ for (const child of $("settings").children) barObserver.observe(child);
 // panel for a second copy of "Listening" on every quiet turn.
 let listeningMessage = false;
 function syncResponse() {
+  const taskChoice = !$("taskChoice").hidden;
   $("response").hidden =
-    !$("approval").hidden ||
-    !$("answer").textContent ||
-    (listeningMessage && voice && !$("identity").hidden);
+    !taskChoice &&
+    (!$("approval").hidden ||
+      !$("answer").textContent ||
+      (listeningMessage && voice && !$("identity").hidden));
 }
 function refresh() {
   const text = !!input.value.trim();
@@ -154,6 +156,11 @@ function reset() {
   context = null;
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
+  $("taskChoice").hidden = true;
+  $("taskChoiceActions")
+    .querySelectorAll("button")
+    .forEach((choice) => (choice.disabled = false));
+  syncResponse();
   voice = busy = false;
   $("approval").hidden = true;
   preview("");
@@ -225,6 +232,14 @@ async function beginVoice(automatic = false) {
   }
 }
 $("stop").onclick = () => sky.send("stop");
+$("taskChoiceActions").onclick = (event) => {
+  const button = event.target.closest("[data-task-choice]");
+  if (!button) return;
+  $("taskChoiceActions")
+    .querySelectorAll("button")
+    .forEach((choice) => (choice.disabled = true));
+  sky.send("taskChoice", button.dataset.taskChoice);
+};
 document.onkeydown = (e) => {
   if (e.isComposing) return;
   if (e.key === "Escape") {
@@ -330,6 +345,23 @@ sky.on("ui", async (name, data) => {
       break;
     case "status":
       status(data);
+      break;
+    case "taskChoice":
+      $("taskChoiceTitle").textContent = tr(
+        "A new task arrived while the current task is running. What should I do?",
+      );
+      $("taskChoiceRequest").textContent = data?.request || "";
+      $("taskChoice").hidden = false;
+      $("taskChoiceActions")
+        .querySelectorAll("button")
+        .forEach((choice) => (choice.disabled = false));
+      syncResponse();
+      resizeBar();
+      break;
+    case "taskChoiceResolved":
+      $("taskChoice").hidden = true;
+      syncResponse();
+      resizeBar();
       break;
     case "whisperUnavailable":
       status(data, true);

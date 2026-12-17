@@ -16,6 +16,7 @@ function centerButton(step, item) {
   return (
     step.action === "click" &&
     item?.role === "button" &&
+    item.target?.taskbar !== true &&
     Math.abs(step.x - item.x) <= 1 &&
     Math.abs(step.y - item.y) <= 1
   );
@@ -29,6 +30,25 @@ function needsReview(step) {
 const mutates = (s) =>
   s.action.includes("click") ||
   ["type", "press", "scroll", "open"].includes(s.action);
+function closesWindow(step, item) {
+  if (step.action === "press")
+    return /^(?:(?:primary|ctrl)(?:\+shift)?\+w|(?:primary|meta)\+q|alt\+f4)$/i.test(
+      step.text,
+    );
+  return (
+    step.action.includes("click") &&
+    /\b(?:close|quit|exit|discard)\b/i.test(item?.name || "")
+  );
+}
+function unsavedConfirmation(items) {
+  return items.some(
+    ({ role, name }) =>
+      role === "button" &&
+      /(?:don't\s+save|do not save|discard(?:\s+changes)?|close without saving|leave without saving|не сохранять|nicht speichern|ne pas enregistrer|no guardar|保存しない|저장 안 함|不保存|不儲存|放弃|放棄)/iu.test(
+        name,
+      ),
+  );
+}
 function signature({ action, x, y, dy, text }, item) {
   if (action.includes("click")) {
     if (!item) return { action, x, y };
@@ -57,6 +77,7 @@ class Guard {
     read,
     approve,
     patchMatches,
+    windowBounds,
     showLabel,
     delay = wait,
     reviewMode = () => "all",
@@ -67,6 +88,7 @@ class Guard {
       read,
       approve,
       patchMatches,
+      windowBounds,
       showLabel,
       delay,
       reviewMode,
@@ -94,10 +116,51 @@ class Guard {
   get signal() {
     return this.controller.signal;
   }
-  map() {
+  async readMap({ includeTaskbar = false } = {}) {
     const bounds = this.bounds();
-    if (!bounds) return Promise.resolve([]);
-    return this.access.run("snapshot").then((s) => controlMap(s, bounds));
+    if (!bounds) return { items: [], window: null };
+    const snapshot = await this.access.run("snapshot");
+    const activeItems = controlMap(snapshot, bounds);
+    const taskbar =
+      includeTaskbar && typeof this.access.adapter?.taskbar === "function"
+        ? await this.access.run("taskbar")
+        : null;
+    return {
+      items: [...controlMap(taskbar, bounds), ...activeItems],
+      window: snapshot?.window || null,
+    };
+  }
+  async taskbarMap() {
+    const bounds = this.bounds();
+    if (!bounds || typeof this.access.adapter?.taskbar !== "function")
+      return [];
+    const snapshot = await this.access.run("taskbar");
+    return controlMap(snapshot, bounds);
+  }
+  map() {
+    return this.readMap().then(({ items }) => items);
+  }
+  windowRegion(rect) {
+    const display = this.bounds();
+    if (
+      !display ||
+      !rect ||
+      ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) ||
+      rect.width < 1 ||
+      rect.height < 1
+    )
+      return null;
+    const left = Math.max(display.x, rect.x);
+    const top = Math.max(display.y, rect.y);
+    const right = Math.min(display.x + display.width, rect.x + rect.width);
+    const bottom = Math.min(display.y + display.height, rect.y + rect.height);
+    if (right <= left || bottom <= top) return null;
+    return {
+      x: ((left - display.x) * 1000) / display.width,
+      y: ((top - display.y) * 1000) / display.height,
+      width: ((right - left) * 1000) / display.width,
+      height: ((bottom - top) * 1000) / display.height,
+    };
   }
   // Bind the review to the exact control shown, even when several have
   // the same name. Never replace it with a new snapshot at this position.
@@ -108,7 +171,7 @@ class Guard {
     const frame = await this.read();
     signal.throwIfAborted();
     if (!frame || hit([item], item.x, item.y) !== item) stale();
-    this.observation = { frame, map: [item] };
+    this.observation = { frame, map: [item], window: item.target.window };
   }
   async point(text, language) {
     const target = pointTarget(text, language);
@@ -138,9 +201,16 @@ class Guard {
       this.access.close();
       return "";
     }
-    const current = (this.observation = { frame, map: this.map() });
+    const snapshot = this.readMap({ includeTaskbar: share });
+    const current = {
+      frame,
+      snapshot,
+      map: snapshot.then(({ items }) => items),
+      window: snapshot.then(({ window }) => window),
+    };
+    this.observation = current;
     if (!share) return "";
-    const controls = await current.map;
+    const { items: controls } = await current.snapshot;
     return this.observation === current ? hints(controls) : "";
   }
   takeFrame() {
@@ -151,15 +221,35 @@ class Guard {
   async before(step, check, { requireReview = false } = {}) {
     const { signal, observation } = this;
     this.cached = null;
+    this.closeRisk = false;
+    signal.throwIfAborted();
+    const relevantWindow = ["press", "type"].includes(step.action);
+    const observedWindow =
+      relevantWindow && this.windowBounds && observation?.window
+        ? await observation.window
+        : null;
     signal.throwIfAborted();
     if (this.unverified && !observation?.map && mutates(step))
       throw Error("Paused · Waiting for a new screen.");
     const click = step.action.includes("click");
-    const item =
+    let item =
       click && step.x != null && observation
         ? hit(await (observation.map ??= this.map()), step.x, step.y)
         : null;
     signal.throwIfAborted();
+    if (
+      click &&
+      step.x != null &&
+      observation &&
+      !item &&
+      typeof this.access.adapter?.taskbar === "function"
+    ) {
+      const taskbarItems = await this.taskbarMap();
+      signal.throwIfAborted();
+      item = hit(taskbarItems, step.x, step.y);
+      if (item) observation.map = taskbarItems;
+    }
+    this.closeRisk = closesWindow(step, item);
     if (mutates(step)) {
       this.attempt = signature(step, item);
       if (repeats(this.attempt, this.retry))
@@ -182,12 +272,21 @@ class Guard {
       signal.throwIfAborted();
       await check(true);
     }
+    const targetWindow =
+      relevantWindow && this.windowBounds ? await this.windowBounds() : null;
+    if (observedWindow && targetWindow?.window !== observedWindow) stale();
     // A target must still look as it did in the proposal after confirmation.
-    // This also protects unlabelled controls and apps with no accessibility API.
+    // For keyboard input, compare the active window rather than unrelated
+    // desktop pixels such as the taskbar clock.
     {
       const now = await this.read();
       signal.throwIfAborted();
-      if (!this.patchMatches(frame, now, step)) stale();
+      const currentWindow =
+        relevantWindow && this.windowBounds ? await this.windowBounds() : null;
+      if (targetWindow?.window && currentWindow?.window !== targetWindow.window)
+        stale();
+      const region = this.windowRegion(targetWindow?.bounds);
+      if (!this.patchMatches(frame, now, step, region)) stale();
     }
     await check();
     if (!item) return { frame };
@@ -234,6 +333,8 @@ class Guard {
   async after(step, more) {
     if (!mutates(step)) return "";
     const { signal, observation } = this;
+    const closeRisk = this.closeRisk;
+    this.closeRisk = false;
     if (!observation) return "";
     const next = async () => {
       signal.throwIfAborted();
@@ -249,7 +350,24 @@ class Guard {
     const unchanged = (frame) =>
       frame === observation.frame ||
       (local && this.patchMatches(observation.frame, frame, step));
-    let frame = await next();
+    let frame;
+    if (closeRisk) {
+      const [current, snapshot] = await Promise.all([next(), this.readMap()]);
+      frame = current;
+      const observedWindow = observation.window
+        ? await observation.window
+        : null;
+      const { items, window } = snapshot;
+      signal.throwIfAborted();
+      if (observedWindow && window && window !== observedWindow)
+        throw Error(
+          "Paused · The active window changed after closing. Check before continuing.",
+        );
+      if (unsavedConfirmation(items))
+        throw Error(
+          "Paused · Possible unsaved changes. Review the prompt and choose whether to save before continuing.",
+        );
+    } else frame = await next();
     let same = unchanged(frame);
     if (same) {
       await this.delay(120);
@@ -262,11 +380,23 @@ class Guard {
     this.cached = { frame, at: performance.now() };
     // Another complete call can arrive in this same model response.
     // Keep its baseline, but never reuse the previous control identities.
-    this.observation = { frame, map: null };
+    this.observation = {
+      frame,
+      map: null,
+      window: this.windowBounds
+        ? this.windowBounds().then((target) => target?.window || null)
+        : null,
+    };
     return this.unverified
       ? (local ? uncertainClick : uncertain) +
           (more ? " Remaining actions were skipped." : "")
       : changed;
   }
 }
-module.exports = { Guard, needsReview, mutates };
+module.exports = {
+  Guard,
+  needsReview,
+  mutates,
+  closesWindow,
+  unsavedConfirmation,
+};

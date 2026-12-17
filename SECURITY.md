@@ -8,6 +8,8 @@ Opensky can click and type in apps with your desktop permissions. A model can mi
 
 **Press Stop in the bar or tray to end the session.** You can use the tray even when the bar is hidden. Stop cancels pending work. It can’t undo a click or keystroke that already reached an app. On Omarchy, set up the [stop shortcut](docs/linux.md) before testing.
 
+When Gemini Live pauses an action because its target changed or an approval was cancelled, it abandons the current action and keeps listening. It does not retry stale coordinates. The microphone and screen stream remain active until you press Stop.
+
 ## What leaves your computer?
 
 | Connection | What gets sent and where |
@@ -43,7 +45,9 @@ Use [trusted local servers](docs/local.md). Disable Ollama cloud features and St
 
 [Saved workflows](docs/commands.md#save-and-replay-a-workflow) store names and command templates in plain text in the app data directory. Only save templates you trust. Enter private values at replay time, and stop any live audio or video sharing first. Opensky keeps recognized workflow requests from the bar and local Whisper out of model conversations. Sensitive steps still require approval even if you have reduced prompts for model actions.
 
-Opensky can read names, roles, locations and local identifiers for supported controls in the foreground window. These checks use macOS Accessibility, Windows UI Automation or Linux AT-SPI on X11. They exclude editable values and password fields. They run during requests, never as a continuous background scan. Opensky drops the map when you stop or finish a task. Screenshots still cover the primary display.
+Opensky can read names, roles, locations and local identifiers for supported controls in the foreground window. These checks use macOS Accessibility, Windows UI Automation or Linux AT-SPI on X11. They exclude editable values and password fields. On Windows, a separate, bounded scan rooted only at the primary taskbar can find and validate taskbar controls; it does not broaden app scans beyond the foreground window. These checks run during requests, never as a continuous background scan. Opensky drops the map when you stop or finish a task. Screenshots still cover the primary display. On Windows, the floating control bar is excluded from screen captures and moved away if it overlaps a pointer target.
+
+Multi-action requests run in short batches and check for progress between actions. If a close action exposes an accessible “Don't Save” or discard choice, Opensky pauses rather than choosing it. Other applications may show prompts the accessibility layer cannot recognize; watch the screen and answer those yourself.
 
 For [numbered navigation](docs/commands.md#choose-a-control-by-number), Opensky holds the selected window's control references locally between commands for up to 20 seconds. The overlay receives only badge positions. A numbered click requires local review, including a screen preview, and consumes the list. Stop clears the list. Number commands recognized from typed input or local Whisper do not send the selection or preview to a model.
 

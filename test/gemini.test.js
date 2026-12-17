@@ -82,6 +82,22 @@ async function start(bot) {
   await ready;
   return ws;
 }
+function speakDuringTask(ws, provider, text) {
+  if (provider === "gemini") {
+    ws.message({ voiceActivity: { type: "ACTIVITY_START" } });
+    ws.message({
+      serverContent: { inputTranscription: { text } },
+    });
+    ws.message({ voiceActivity: { type: "ACTIVITY_END" } });
+  } else {
+    ws.message({ type: "input_audio_buffer.speech_started" });
+    ws.message({ type: "input_audio_buffer.speech_stopped" });
+    ws.message({
+      type: "conversation.item.input_audio_transcription.completed",
+      transcript: text,
+    });
+  }
+}
 test("Google setup blocks media until handshake and typed input starts no background capture", async (t) => {
   const { bot, answers } = setup(t);
   const asking = bot.ask("What color?");
@@ -115,7 +131,7 @@ test("Google setup blocks media until handshake and typed input starts no backgr
   });
   assert.deepEqual(answers, ["Blue."]);
 });
-test("Gemini pairs controls with the typed turn and final tool image", async (t) => {
+test("Gemini rejects multiple subtasks without acting and provides a fresh image for correction", async (t) => {
   const frames = [blue, red],
     observed = [];
   const { bot, actions, errors } = setup(t, "gemini", {
@@ -138,14 +154,28 @@ test("Gemini pairs controls with the typed turn and final tool image", async (t)
     },
   });
   await flush();
-  assert.deepEqual(observed, [blue, red]);
-  assert.deepEqual(actions, [label, second]);
-  const results = ws.sent.at(-1).toolResponse.functionResponses;
-  assert.deepEqual(
-    results.map((r) => r.response.output),
-    ["Executed", "Executed\nred controls"],
+  assert.deepEqual(observed, [blue]);
+  assert.deepEqual(actions, []);
+  const correction = ws.sent.at(-1).toolResponse.functionResponses;
+  assert.equal(correction.length, 2);
+  assert.match(
+    correction[0].response.output,
+    /No actions in this batch were run/,
   );
-  assert.equal(results.at(-1).parts[0].inlineData.data, "cmVk");
+  assert.equal(correction[1].parts[0].inlineData.data, "Ymx1ZQ==");
+  ws.message({
+    toolCall: {
+      functionCalls: [{ ...call, id: "three" }],
+    },
+  });
+  await flush();
+  await bot.screen.reading;
+  await flush();
+  assert.deepEqual(observed, [blue, red]);
+  assert.deepEqual(actions, [label]);
+  const result = ws.sent.at(-1).toolResponse.functionResponses[0];
+  assert.equal(result.response.output, "Executed\nred controls");
+  assert.equal(result.parts[0].inlineData.data, "cmVk");
   assert.deepEqual(errors, []);
 });
 
@@ -338,6 +368,210 @@ test("an invalid later call prevents the entire group from running", async (t) =
   assert.match(errors[0], /Unsupported action/);
   assert.equal(ws.readyState, 3);
 });
+
+test("an unsupported shortcut gets one correction without stopping Gemini Live", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const { bot, actions, answers, errors } = setup(t, provider);
+    const ws = await start(bot);
+    await bot.ask("Save this file");
+    const unsupported = {
+      ...call,
+      args: { steps: [{ action: "press", text: "ctrl+f5" }] },
+    };
+
+    await bot.receive({ calls: [unsupported] });
+    assert.deepEqual(actions, []);
+    assert.deepEqual(errors, []);
+    assert.equal(bot.closed, undefined);
+    assert.equal(ws.readyState, 1);
+    assert.match(JSON.stringify(ws.sent), /Unsupported shortcut/);
+    assert.match(JSON.stringify(ws.sent), /No actions in this batch were run/);
+
+    await bot.receive({
+      calls: [
+        {
+          ...call,
+          id: "two",
+          args: { steps: [{ action: "press", text: "ctrl+s" }] },
+        },
+      ],
+    });
+    assert.deepEqual(actions, [[{ action: "press", text: "ctrl+s" }]]);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(answers, []);
+    assert.equal(ws.readyState, 1);
+  }
+});
+
+test("a second unsupported shortcut ends only the request, not the live session", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const { bot, actions, answers, errors } = setup(t, provider);
+    const ws = await start(bot);
+    await bot.ask("Save this file");
+    const unsupported = {
+      ...call,
+      args: { steps: [{ action: "press", text: "ctrl+f5" }] },
+    };
+    await bot.receive({ calls: [unsupported] });
+    await bot.receive({ calls: [{ ...unsupported, id: "two" }] });
+
+    assert.deepEqual(actions, []);
+    assert.deepEqual(errors, []);
+    assert.match(
+      answers[0],
+      /Please restate your request using a supported shortcut/,
+    );
+    assert.equal(bot.closed, undefined);
+    assert.equal(ws.readyState, 1);
+  }
+});
+
+test("an execution-time shortcut error is not retried", async (t) => {
+  const attempts = [];
+  const { bot, errors } = setup(t, "gemini", {
+    act: async (steps) => {
+      attempts.push(steps);
+      throw Error("Unsupported shortcut");
+    },
+  });
+  const ws = await start(bot);
+  await bot.ask("Save this file");
+  await bot
+    .receive({
+      calls: [
+        { ...call, args: { steps: [{ action: "press", text: "ctrl+s" }] } },
+      ],
+    })
+    .catch((error) => bot.fail(error.message));
+
+  assert.deepEqual(attempts, [[{ action: "press", text: "ctrl+s" }]]);
+  assert.deepEqual(errors, ["Unsupported shortcut"]);
+  assert.equal(ws.readyState, 3);
+});
+
+test("unrelated speech is ignored and a wake-word task waits for the user's choice", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const prompts = [];
+    const { bot } = setup(t, provider, {
+      askTaskChoice: ({ request }) => prompts.push(request),
+    });
+    const ws = await start(bot);
+    await bot.ask("Current task");
+    bot.audio(Buffer.alloc(bot.rate / 25));
+    speakDuringTask(ws, provider, "I was just talking");
+    assert.deepEqual(prompts, []);
+    assert.equal(bot.turn.request, "Current task");
+
+    speakDuringTask(ws, provider, "Opensky open calculator");
+    assert.deepEqual(prompts, ["open calculator"]);
+    assert.equal(bot.turn.request, "Current task");
+    assert.equal(bot.closed, undefined);
+  }
+});
+
+test("a queued voice task starts after the current task completes", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const { bot, answers } = setup(t, provider);
+    const ws = await start(bot);
+    await bot.ask("Current task");
+    bot.audio(Buffer.alloc(bot.rate / 25));
+    speakDuringTask(ws, provider, "Opensky open calculator");
+    assert.equal(bot.resolveTaskChoice("queue"), true);
+
+    await bot.receive({ done: true });
+
+    assert.equal(bot.turn.request, "open calculator");
+    assert.deepEqual(answers, ["Current task complete. Starting queued task."]);
+    assert.equal(bot.closed, undefined);
+  }
+});
+
+test("after-this speech queues a task without prompting", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const { bot } = setup(t, provider, {
+      askTaskChoice: () => assert.fail("queued requests do not need a prompt"),
+    });
+    const ws = await start(bot);
+    await bot.ask("Current task");
+    bot.audio(Buffer.alloc(bot.rate / 25));
+    speakDuringTask(ws, provider, "after this task, open calculator");
+
+    await bot.receive({ done: true });
+
+    assert.equal(bot.turn.request, "open calculator");
+  }
+});
+
+test("the new-task prompt can switch, queue, or ignore the request", async (t) => {
+  for (const choice of ["switch", "queue", "ignore"]) {
+    const { bot, answers } = setup(t, "gemini");
+    const ws = await start(bot);
+    await bot.ask("Current task");
+    bot.audio(Buffer.alloc(bot.rate / 25));
+    speakDuringTask(ws, "gemini", "Opensky open calculator");
+    assert.equal(bot.resolveTaskChoice(choice), true);
+
+    await bot.receive({ done: true });
+
+    if (choice === "switch") {
+      assert.equal(bot.turn.request, "open calculator");
+      assert.match(answers[0], /Switching to the new task/);
+    } else if (choice === "queue") {
+      assert.equal(bot.turn.request, "open calculator");
+      assert.match(answers[0], /Starting queued task/);
+    } else {
+      assert.equal(bot.turn, null);
+      assert.deepEqual(answers, ["Done"]);
+    }
+  }
+});
+
+test("a spoken stop cancels the current action and keeps Live connected", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    let release;
+    const { bot, answers, errors } = setup(t, provider, {
+      act: () => new Promise((resolve) => (release = resolve)),
+      cancel: () => release?.("Cancelled"),
+    });
+    const ws = await start(bot);
+    await bot.ask("Current task");
+    bot.audio(Buffer.alloc(bot.rate / 25));
+    const action = bot.receive({ calls: [call] });
+    assert.equal(typeof release, "function");
+    speakDuringTask(ws, provider, "stop");
+    await action;
+
+    assert.deepEqual(errors, []);
+    assert.match(answers[0], /Task stopped/);
+    assert.equal(bot.turn, null);
+    assert.equal(bot.closed, undefined);
+    assert.equal(ws.readyState, 1);
+    assert.match(JSON.stringify(ws.sent.at(-1)), /user stopped this task/i);
+  }
+});
+
+test("a stop during observation prevents the pending action from starting", async (t) => {
+  const observation = Promise.withResolvers();
+  const { bot, actions, answers } = setup(t, "gemini", {
+    observe: () => observation.promise,
+  });
+  const ws = await start(bot);
+  bot.audio(Buffer.alloc(bot.rate / 25));
+  await flush();
+  ws.message({
+    serverContent: { inputTranscription: { text: "Current task" } },
+  });
+  const action = bot.receive({ calls: [call] });
+  await flush();
+  speakDuringTask(ws, "gemini", "stop");
+  observation.resolve("");
+  await action;
+
+  assert.deepEqual(actions, []);
+  assert.match(answers[0], /Task stopped/);
+  assert.equal(bot.turn, null);
+});
+
 test("Windows typing pauses spare the live deadline only during input", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const text = "x".repeat(5000);
@@ -390,6 +624,30 @@ test("a stalled action gets only the typing pause already incurred", async (t) =
   assert.match(errors[0], /timed out/);
   stalled.resolve();
   await pending;
+});
+
+test("a target-change safety pause keeps Gemini Live listening without retrying", async (t) => {
+  for (const provider of ["gemini", "routerlive"]) {
+    const { bot, answers, errors } = setup(t, provider, {
+      act: async () => {
+        throw Error("Paused · The target changed. Ask again.");
+      },
+    });
+    const ws = await start(bot);
+    await bot.ask("Click the button");
+    await bot.receive({ calls: [call] });
+    assert.deepEqual(errors, []);
+    assert.deepEqual(answers, ["Paused · The target changed. Ask again."]);
+    assert.equal(bot.closed, undefined);
+    assert.equal(bot.turn, null);
+    assert.equal(ws.readyState, 1);
+    assert.match(
+      JSON.stringify(ws.sent.at(-1)),
+      /Paused · The target changed\. Ask again\./,
+    );
+    await bot.ask("Try again");
+    assert.equal(bot.turn?.preparing, false);
+  }
 });
 
 test("tool cancellation aborts in-flight work and late tool feedback", async (t) => {

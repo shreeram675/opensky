@@ -1,7 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validate } = require("../app/commands");
-const { Guard, needsReview } = require("../app/controls/guard");
+const {
+  Guard,
+  needsReview,
+  closesWindow,
+  unsavedConfirmation,
+} = require("../app/controls/guard");
 const { controlMap, hints, hit, cleanName } = require("../app/controls/map");
 const { Access } = require("../app/controls/platform");
 const { saveConfig, reviewModes } = require("../app/providers");
@@ -20,11 +25,14 @@ const view = (...controls) => ({ window: "private-window", controls });
 const noop = async () => {};
 function setup({
   snapshot = () => view(button),
+  taskbarSnapshot,
   screen = [],
   allow = true,
   press = () => true,
   matches = () => true,
   reviewMode,
+  windowBounds,
+  patchMatches = (a, b) => a === b,
 } = {}) {
   const events = [];
   const guard = new Guard({
@@ -32,6 +40,7 @@ function setup({
     access: new Access(
       {
         snapshot,
+        taskbar: taskbarSnapshot,
         press: (arg) => {
           events.push("press");
           return press(arg);
@@ -44,7 +53,8 @@ function setup({
       120,
     ),
     read: async () => screen.shift() ?? "before",
-    patchMatches: (a, b) => a === b,
+    patchMatches,
+    windowBounds,
     approve: async (proposal) => {
       events.push("ask");
       return typeof allow === "function" ? allow(proposal) : allow;
@@ -87,6 +97,20 @@ test("only named, in-bounds controls are eligible and native identities stay pri
     assert.equal(cleanName(s), "");
   assert.equal(cleanName("  검색  "), "검색");
 });
+test("close actions are identified and unsaved-change choices are detected", () => {
+  assert(closesWindow({ action: "press", text: "primary+w" }));
+  assert(closesWindow({ action: "press", text: "alt+f4" }));
+  assert(closesWindow({ action: "click" }, { name: "Close tab" }));
+  assert.equal(closesWindow({ action: "press", text: "enter" }), false);
+  assert(
+    unsavedConfirmation([
+      { role: "button", name: "Save" },
+      { role: "button", name: "Don't Save" },
+      { role: "button", name: "Cancel" },
+    ]),
+  );
+  assert.equal(unsavedConfirmation([{ role: "button", name: "Close" }]), false);
+});
 test("sharing is explicit, and changing a custom destination revokes it", () => {
   const prefs = {
     provider: "custom",
@@ -127,6 +151,28 @@ test("local detection starts with no wait for the helper, labels are optional", 
   let release;
   const { guard } = setup({
     snapshot: () => new Promise((resolve) => (release = resolve)),
+  });
+  test("taskbar controls are shared only with permission and used as a click fallback", async () => {
+    const taskbarSnapshot = () => ({
+      ...view(button),
+      taskbar: true,
+    });
+    const { guard, events } = setup({
+      snapshot: () => view(),
+      taskbarSnapshot,
+    });
+    await guard.observe("before");
+    const target = await guard.before(click, noop);
+    assert.equal(target.target.taskbar, true);
+    assert.deepEqual(events, ["ask"]);
+    await guard.recheck(target, click);
+    assert.deepEqual(events, ["ask", "matches"]);
+
+    const shared = setup({
+      snapshot: () => view(),
+      taskbarSnapshot,
+    });
+    assert.match(await shared.guard.observe("before", true), /Search/);
   });
   assert.equal(await guard.observe("before"), "");
   release(view(button));
@@ -413,6 +459,23 @@ test("no progress stops a dependent batch and blocks even a slightly shifted rep
   guard.reset();
   assert.equal(guard.unverified, false);
 });
+test("closing actions pause before continuing when a save-discard prompt appears", async () => {
+  let snapshots = 0;
+  const { guard, events } = setup({
+    snapshot: () =>
+      view({
+        ...button,
+        name: ++snapshots === 1 ? "Search" : "Don't Save",
+      }),
+    screen: ["before", "after"],
+  });
+  const close = { action: "press", text: "primary+w" };
+  await guard.observe("before");
+  await guard.before(close, noop);
+  await assert.rejects(guard.after(close, true), /Possible unsaved changes/);
+  assert.equal(snapshots, 2);
+  assert.deepEqual(events, ["ask"]);
+});
 test("an unverified coordinate click cannot cross a rounding boundary to retry", async () => {
   const { guard, events } = setup({ snapshot: () => view() });
   const first = { ...click, x: 502, y: 502 };
@@ -484,6 +547,41 @@ test("unrelated motion cannot confirm a click or unlock dependent input", async 
 });
 test("delayed local feedback counts and unrelated actions keep whole-frame checks", async () => {
   const { guard } = setup({ screen: ["clock", "local", "scrolled"] });
+  test("keyboard checks use the active window region and ignore unrelated desktop changes", async () => {
+    let compared;
+    const { guard } = setup({
+      screen: ["taskbar-clock-changed"],
+      windowBounds: async () => ({
+        window: "private-window",
+        bounds: { x: 120, y: 80, width: 900, height: 600 },
+      }),
+      patchMatches: (before, current, step, region) => {
+        compared = { before, current, step, region };
+        return true;
+      },
+    });
+    await guard.observe("before");
+    await guard.before({ action: "type", text: "hello" }, noop);
+    assert.deepEqual(compared, {
+      before: "before",
+      current: "taskbar-clock-changed",
+      step: { action: "type", text: "hello" },
+      region: { x: 100, y: 100, width: 750, height: 750 },
+    });
+  });
+  test("keyboard actions still pause if the active window changes", async () => {
+    const { guard } = setup({
+      windowBounds: async () => ({
+        window: "different-window",
+        bounds: { x: 120, y: 80, width: 900, height: 600 },
+      }),
+    });
+    await guard.observe("before");
+    await assert.rejects(
+      guard.before({ action: "type", text: "hello" }, noop),
+      /target changed/,
+    );
+  });
   guard.patchMatches = (baseline, current, step) => {
     assert.equal(step, click);
     return current === "clock";

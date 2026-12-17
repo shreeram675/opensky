@@ -93,6 +93,18 @@ test("Edge, Office and VS Code use fixed executable paths with no arguments", as
     });
 });
 
+test("Chrome launches from standard system-wide or per-user installation paths", async () => {
+  for (const file of [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "D:\\Profile\\Google\\Chrome\\Application\\chrome.exe",
+  ])
+    await openWindowsApp("chrome", {
+      env,
+      exists: (path) => path === file,
+      run: launch(file),
+    });
+});
+
 test("Store apps require registration and launch only by their fixed identifier", async () => {
   const explorer = "C:\\Windows\\explorer.exe";
   for (const [name, id] of [

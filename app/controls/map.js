@@ -52,6 +52,8 @@ function controlMap(snapshot, bounds) {
       top = ((y - bounds.y) * 1000) / bounds.height;
     const w = (width * 1000) / bounds.width,
       h = (height * 1000) / bounds.height;
+    const target = { window: snapshot.window, control };
+    if (snapshot.taskbar === true) target.taskbar = true;
     items.push({
       name,
       role: control.role,
@@ -61,7 +63,7 @@ function controlMap(snapshot, bounds) {
       h,
       x: Math.round(left + w / 2),
       y: Math.round(top + h / 2),
-      target: { window: snapshot.window, control },
+      target,
     });
   }
   return items;

@@ -3,12 +3,47 @@ const { isDeepStrictEqual } = require("node:util");
 const { setTimeout: delay } = require("node:timers/promises");
 const { validate, local } = require("./commands");
 const { matchLabel, readWords } = require("./pointing");
-const { isLoud } = require("./speech");
 const { google, router } = require("./gemini-wire");
 const { liveModels } = require("./providers");
 
 const jpeg = "data:image/jpeg;base64,";
 const frameInterval = 1000;
+const wakeWord = /^(?:hey[, ]+)?(?:opensky|open sky)[,:\s-]*/i;
+function directive(text) {
+  const spoken = text
+    .trim()
+    .replace(/[.!?]+$/, "")
+    .trim();
+  const addressed = wakeWord.test(spoken);
+  const request = spoken.replace(wakeWord, "").trim();
+  if (
+    /^(?:stop|cancel|quit)(?:\s+(?:the\s+)?(?:current\s+)?(?:task|request|execution))?$/i.test(
+      request,
+    )
+  )
+    return { type: "stop" };
+  const queued =
+    /^(?:after (?:this|the current)(?: task)?|when (?:you're|you are) done|once (?:you're|you are) done)[,:\s]+(.+)$/i.exec(
+      request,
+    );
+  if (queued) return { type: "queue", task: queued[1].trim() };
+  if (addressed && request) return { type: "choice", task: request };
+}
+function choiceAnswer(text) {
+  const value = text
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]/g, " ")
+    .trim();
+  if (/\b(?:queue|after current|after this task)\b/.test(value)) return "queue";
+  if (/\b(?:ignore|discard|keep current|continue current)\b/.test(value))
+    return "ignore";
+  if (
+    /\b(?:switch|run it now|do it now|stop current and|start the new task)\b/.test(
+      value,
+    )
+  )
+    return "switch";
+}
 
 // Before the socket opens, a transport error says nothing about the API key.
 // Match only known codes. The error text can contain a credential or URL.
@@ -122,6 +157,7 @@ class Gemini {
     );
     this.rate = this.wire.rate;
     this.seen = new Set();
+    this.queuedTasks = [];
   }
   async voiceReady() {
     await this.connect();
@@ -275,12 +311,6 @@ class Gemini {
     if (this.ws.bufferedAmount > 1024 * 1024)
       return this.fail("Gemini Live upload stalled. Check your connection.");
     this.send(this.wire.audio(data.toString("base64")));
-    // OpenRouter can deliver speech_stopped without a speech_started event.
-    // Cancel a running batch locally while the provider detects the new turn.
-    if (!this.direct && this.turn) {
-      this.loud = isLoud(data) ? this.loud + 1 : 0;
-      if (this.loud >= 4) this.barge();
-    }
   }
   begin() {
     this.turn?.controller.abort();
@@ -289,12 +319,164 @@ class Gemini {
       reply: "",
       controller: new AbortController(),
     });
-    this.loud = 0;
     this.arm();
     this.prepare?.();
     this.status("Thinking…");
     this.deadline(turn);
     return turn;
+  }
+  requestTaskChoice(request) {
+    if (!this.turn || typeof request !== "string" || !request.trim())
+      return false;
+    this.openTaskChoice(this.turn, request.trim());
+    return true;
+  }
+  openTaskChoice(turn, request) {
+    if (this.turn !== turn || turn.taskChoice) return;
+    let resolve;
+    const pending = {
+      request,
+      promise: new Promise((done) => (resolve = done)),
+    };
+    pending.resolve = resolve;
+    turn.taskChoice = pending;
+    this.askTaskChoice?.({
+      request,
+      current: turn.request || turn.heard || "",
+    });
+  }
+  resolveTaskChoice(choice) {
+    const pending = this.turn?.taskChoice;
+    if (!pending || !["switch", "queue", "ignore"].includes(choice))
+      return false;
+    pending.resolve(choice);
+    this.taskChoiceResolved?.();
+    return true;
+  }
+  async waitForTaskChoice(turn) {
+    const pending = turn.taskChoice;
+    if (!pending) return;
+    const choice = await pending.promise;
+    if (this.turn !== turn) return;
+    if (turn.taskChoice === pending) turn.taskChoice = null;
+    if (choice === "queue") {
+      this.queuedTasks.push(pending.request);
+      turn.taskFeedback = `The user queued "${pending.request}" for after the current task. Continue only the current task.`;
+      this.status("Queued after the current task.");
+    } else if (choice === "ignore") {
+      turn.taskFeedback =
+        "The user chose to ignore the new request. Continue only the current task.";
+    } else if (choice === "switch") turn.switchTo = pending.request;
+    return choice;
+  }
+  createSpeechCandidate(turn) {
+    if (turn.speechCandidate) return turn.speechCandidate;
+    let resolve;
+    const candidate = {
+      text: "",
+      final: false,
+      promise: new Promise((done) => (resolve = done)),
+      resolve: null,
+    };
+    candidate.resolve = resolve;
+    turn.speechCandidate = candidate;
+    return candidate;
+  }
+  finishSpeechCandidate(turn, candidate) {
+    if (turn.speechCandidate !== candidate) return;
+    clearTimeout(candidate.timer);
+    turn.speechCandidate = null;
+    const spoken = candidate.text.trim();
+    if (spoken && turn.taskChoice) {
+      const choice = choiceAnswer(spoken);
+      if (choice) this.resolveTaskChoice(choice);
+    } else if (spoken) {
+      const command = directive(spoken);
+      if (command?.type === "stop") this.stopTask(turn);
+      else if (command?.type === "queue") {
+        this.queuedTasks.push(command.task);
+        turn.taskFeedback = `The user queued "${command.task}" for after the current task. Continue only the current task.`;
+        this.status("Queued after the current task.");
+      } else if (command?.type === "choice")
+        this.openTaskChoice(turn, command.task);
+    }
+    candidate.resolve();
+  }
+  async waitForSpeech(turn) {
+    const candidate = turn.speechCandidate;
+    if (candidate) await candidate.promise;
+  }
+  stopTask(turn) {
+    if (this.turn !== turn) return;
+    this.queuedTasks.length = 0;
+    turn.stopRequested = true;
+    if (turn.taskChoice) this.resolveTaskChoice("ignore");
+    turn.controller.abort();
+    this.cancel();
+    if (!turn.pending) this.finishStopped(turn, [], []);
+  }
+  finishStopped(turn, calls, results) {
+    if (this.turn !== turn) return;
+    const stopped = calls.map(
+      (call, index) =>
+        results[index] || {
+          id: call.id,
+          name: "desktop",
+          response: {
+            output: "The user stopped this task. No further actions will run.",
+          },
+        },
+    );
+    if (results.length)
+      stopped[results.length - 1].response.output +=
+        "\nThe user stopped this task. No further actions will run.";
+    if (stopped.length)
+      for (const message of this.wire.results(stopped, null, true))
+        this.send(message);
+    turn.pending = null;
+    this.turn = null;
+    turn.controller.abort();
+    clearTimeout(this.timer);
+    this.done("Task stopped. Listening…");
+    this.renewIfIdle();
+  }
+  finishSwitch(turn, request, calls = [], results = []) {
+    if (this.turn !== turn) return;
+    this.queuedTasks.length = 0;
+    const stopped = calls.map(
+      (call, index) =>
+        results[index] || {
+          id: call.id,
+          name: "desktop",
+          response: {
+            output:
+              "The user chose to stop this task and switch. No further actions will run.",
+          },
+        },
+    );
+    if (results.length)
+      stopped[results.length - 1].response.output +=
+        "\nThe user chose to switch tasks. No further actions will run.";
+    if (stopped.length)
+      for (const message of this.wire.results(stopped, null, true))
+        this.send(message);
+    turn.pending = null;
+    this.turn = null;
+    turn.controller.abort();
+    clearTimeout(this.timer);
+    this.cancel();
+    this.done("Switching to the new task. Listening…");
+    this.ask(request).catch((error) => this.fail(error.message));
+  }
+  completeTurn(turn, message) {
+    if (this.turn !== turn) return;
+    turn.controller.abort();
+    this.turn = null;
+    clearTimeout(this.timer);
+    const next = this.queuedTasks.shift();
+    this.done(next ? "Current task complete. Starting queued task." : message);
+    if (next) this.ask(next).catch((error) => this.fail(error.message));
+    else this.renewIfIdle();
   }
   // Count only pauses after delivered characters. Reserving time for the
   // whole string would also extend approval waits and stalled actions.
@@ -317,6 +499,7 @@ class Gemini {
   }
   async ask(text) {
     const turn = this.begin();
+    turn.request = text;
     turn.preparing = true;
     await this.connect();
     if (this.turn !== turn) return;
@@ -377,26 +560,62 @@ class Gemini {
     }
     if (e.cost != null) this.cost?.(e.cost);
     if (e.started) this.speaking = true;
+    let turn = this.turn;
+    if (e.started && turn) this.createSpeechCandidate(turn);
+    if (e.speechEnded && turn && !turn.speechCandidate) {
+      if (turn.fromSpeech && !turn.initialSpeechEnded)
+        turn.initialSpeechEnded = true;
+      else this.createSpeechCandidate(turn);
+    }
+    let capturedSpeech = false;
+    if (e.transcript && this.streaming && turn?.speechCandidate) {
+      const candidate = turn.speechCandidate;
+      candidate.text = this.direct
+        ? candidate.text + e.transcript
+        : e.transcript;
+      candidate.final ||= e.transcriptFinal === true;
+      capturedSpeech = true;
+      if (candidate.final || (e.speechEnded && candidate.text.trim()))
+        this.finishSpeechCandidate(turn, candidate);
+    }
+    if (e.speechEnded) {
+      this.speaking = false;
+      turn = this.turn;
+      const candidate = turn?.speechCandidate;
+      if (candidate) {
+        if (candidate.text.trim()) this.finishSpeechCandidate(turn, candidate);
+        else
+          candidate.timer = setTimeout(
+            () => this.finishSpeechCandidate(turn, candidate),
+            1200,
+          );
+      }
+    }
     if (
-      e.started ||
-      e.interrupted ||
-      e.cancelled?.some((id) => this.turn?.pending?.has(id))
+      (e.interrupted ||
+        e.cancelled?.some((id) => this.turn?.pending?.has(id))) &&
+      !this.turn?.speechCandidate
     ) {
       this.barge();
       return;
     }
     if (e.spoken && this.streaming) {
       this.speaking = false;
-      if (!this.turn) this.begin();
+      if (!this.turn) {
+        const started = this.begin();
+        started.fromSpeech = true;
+        if (e.speechEnded) started.initialSpeechEnded = true;
+      }
     }
-    const turn = this.turn;
+    turn = this.turn;
     // Never let a frame, a greeting or a late response initiate desktop input.
     if (!turn || turn.preparing) return;
-    if (e.transcript && this.streaming) {
+    if (e.transcript && this.streaming && !capturedSpeech) {
       // Google streams input transcription in fragments; OpenRouter sends it whole.
       turn.heard = this.direct
         ? (turn.heard || "") + e.transcript
         : e.transcript;
+      turn.request ||= turn.heard.trim();
       this.expect(turn, turn.heard);
     }
     if (e.delta) {
@@ -418,11 +637,17 @@ class Gemini {
         return;
       }
       if (turn.pending) return;
-      turn.controller.abort();
-      this.turn = null;
-      clearTimeout(this.timer);
-      this.done(turn.reply.trim() || "Done");
-      this.renewIfIdle();
+      if (turn.speechCandidate || turn.taskChoice) {
+        await this.waitForSpeech(turn);
+        if (this.turn !== turn) return;
+        const choice = await this.waitForTaskChoice(turn);
+        if (this.turn !== turn) return;
+        if (turn.stopRequested) return this.finishStopped(turn, [], []);
+        if (choice === "switch" || turn.switchTo)
+          return this.finishSwitch(turn, turn.switchTo, [], []);
+      }
+      if (turn.stopRequested) return this.finishStopped(turn, [], []);
+      this.completeTurn(turn, turn.reply.trim() || "Done");
     }
   }
   renewIfIdle() {
@@ -431,6 +656,74 @@ class Gemini {
     this.disconnect();
     this.connect().catch((err) => this.fail(err.message));
   }
+  rejectBatch(turn, calls) {
+    const correctable =
+      !turn.batchCorrection && turn.rounds + calls.length * 2 <= 20;
+    turn.batchCorrection = true;
+    turn.rounds += calls.length;
+    const ids = new Set(calls.map((call) => call.id));
+    for (const id of ids) this.seen.add(id);
+    turn.pending = ids;
+    turn.toolTurn = this.direct;
+    const output = correctable
+      ? "Multiple subtasks were sent together. No actions in this batch were run. Send one desktop call for the next subtask, then inspect its screenshot before continuing."
+      : "No actions in this batch were run. Continue with one desktop call at a time, or ask the user to restate the request.";
+    const results = calls.map((call) => ({
+      id: call.id,
+      name: "desktop",
+      response: { output },
+    }));
+    const data =
+      correctable && this.direct
+        ? this.screen.previous.slice(jpeg.length)
+        : null;
+    for (const message of this.wire.results(results, data, !correctable))
+      this.send(message);
+    turn.pending = null;
+    if (correctable) {
+      this.deadline(turn);
+      return;
+    }
+    this.turn = null;
+    turn.controller.abort();
+    clearTimeout(this.timer);
+    this.done(output);
+    this.renewIfIdle();
+  }
+  rejectShortcut(turn, calls) {
+    const correctable =
+      !turn.shortcutCorrection && turn.rounds + calls.length * 2 <= 20;
+    turn.shortcutCorrection = true;
+    turn.rounds += calls.length;
+    const ids = new Set(calls.map((call) => call.id));
+    for (const id of ids) this.seen.add(id);
+    turn.pending = ids;
+    turn.toolTurn = this.direct;
+    const output = correctable
+      ? "Unsupported shortcut. No actions in this batch were run. Correct the shortcut once using a supported key."
+      : "Unsupported shortcut. No actions in this batch were run. Please restate your request using a supported shortcut.";
+    const results = calls.map((call) => ({
+      id: call.id,
+      name: "desktop",
+      response: { output },
+    }));
+    const data =
+      correctable && this.direct
+        ? this.screen.previous.slice(jpeg.length)
+        : null;
+    for (const message of this.wire.results(results, data, !correctable))
+      this.send(message);
+    turn.pending = null;
+    if (correctable) {
+      this.deadline(turn);
+      return;
+    }
+    this.turn = null;
+    turn.controller.abort();
+    clearTimeout(this.timer);
+    this.done(output);
+    this.renewIfIdle();
+  }
   async execute(turn, calls) {
     if (calls.every((c) => this.seen.has(c.id))) return;
     const single = !!(turn.builtin || turn.target);
@@ -438,7 +731,7 @@ class Gemini {
     if (turn.pending || turn.rounds + calls.length > 20)
       throw Error("Paused. Ask to continue.");
     const ids = new Set();
-    const batches = calls.map((c) => {
+    const argumentsList = calls.map((c) => {
       if (
         c.name !== "desktop" ||
         typeof c.id !== "string" ||
@@ -448,10 +741,18 @@ class Gemini {
       )
         throw Error("Invalid Gemini Live tool call.");
       ids.add(c.id);
-      return validate(c.args?.steps);
+      return c.args?.steps;
     });
     if (!this.screen.previous)
       throw Error("Waiting for a screen image. Retry your request.");
+    let batches;
+    try {
+      batches = argumentsList.map(validate);
+    } catch (e) {
+      if (e.message !== "Unsupported shortcut") throw e;
+      this.rejectShortcut(turn, calls);
+      return;
+    }
     if (single) {
       const first = batches[0][0];
       if (turn.builtin) {
@@ -461,6 +762,10 @@ class Gemini {
       } else if (!["label", "box"].includes(first.action)) {
         throw Error("A pointing request can only draw a marker.");
       } else batches[0] = [first];
+    }
+    if (calls.length > 1) {
+      this.rejectBatch(turn, calls);
+      return;
     }
     // Live providers can retry an action with a new call ID before the
     // updated screen arrives. Don't apply an identical input twice.
@@ -481,11 +786,25 @@ class Gemini {
     turn.rounds += calls.length;
     for (const id of ids) this.seen.add(id);
     const results = [];
+    turn.activeCalls = calls;
+    turn.activeResults = results;
     try {
+      if (turn.speechCandidate) {
+        await this.waitForSpeech(turn);
+        if (this.turn !== turn) return;
+      }
+      const decision = turn.taskChoice
+        ? await this.waitForTaskChoice(turn)
+        : undefined;
+      if (this.turn !== turn) return;
+      if (turn.stopRequested) return this.finishStopped(turn, calls, results);
+      if (decision === "switch" || turn.switchTo)
+        return this.finishSwitch(turn, turn.switchTo, calls, results);
       // Live audio has no initial text turn. Keep the first lookup local.
       if (!turn.observed && this.observe) {
         await this.observe(this.screen.previous, false);
         if (this.turn !== turn) return;
+        if (turn.stopRequested) return this.finishStopped(turn, calls, results);
         turn.observed = true;
       }
       for (const [i, steps] of batches.entries()) {
@@ -494,6 +813,8 @@ class Gemini {
         if (!skip && turn.target && turn.reading) {
           const point = await turn.reading;
           if (this.turn !== turn) return;
+          if (turn.stopRequested)
+            return this.finishStopped(turn, calls, results);
           if (point)
             input = validate([
               { action: "label", text: turn.target, ...point },
@@ -508,35 +829,86 @@ class Gemini {
           name: "desktop",
           response: { output: output || "Executed" },
         });
+        if (turn.speechCandidate) await this.waitForSpeech(turn);
+        if (this.turn !== turn) return;
+        const nextDecision = turn.taskChoice
+          ? await this.waitForTaskChoice(turn)
+          : undefined;
+        if (this.turn !== turn) return;
+        if (turn.stopRequested) return this.finishStopped(turn, calls, results);
+        if (nextDecision === "switch" || turn.switchTo)
+          return this.finishSwitch(turn, turn.switchTo, calls, results);
       }
       // The app already knows when an exact one-step request is complete.
       // Acknowledge it without asking the model to act or narrate again.
       if (single) {
+        if (turn.taskFeedback) {
+          results.at(-1).response.output += "\n" + turn.taskFeedback;
+          turn.taskFeedback = "";
+        }
         for (const message of this.wire.results(results, null, true))
           this.send(message);
-        this.turn = null;
-        turn.controller.abort();
-        clearTimeout(this.timer);
-        this.done(turn.target ? "Marked · " + turn.target : "Done");
-        this.renewIfIdle();
+        turn.pending = null;
+        turn.activeCalls = null;
+        turn.activeResults = null;
+        this.completeTurn(
+          turn,
+          turn.target ? "Marked · " + turn.target : "Done",
+        );
         return;
       }
       this.arm();
       const data = await this.screen.update(this.direct);
       if (this.turn !== turn) return;
+      if (turn.stopRequested) return this.finishStopped(turn, calls, results);
       const hint = this.observe && (await this.observe(this.screen.previous));
       if (this.turn !== turn) return;
+      if (turn.stopRequested) return this.finishStopped(turn, calls, results);
       if (hint) results.at(-1).response.output += "\n" + hint;
+      if (turn.taskFeedback) {
+        results.at(-1).response.output += "\n" + turn.taskFeedback;
+        turn.taskFeedback = "";
+      }
       turn.pending = null;
+      turn.activeCalls = null;
+      turn.activeResults = null;
       this.deadline(turn);
       for (const message of this.wire.results(results, data))
         this.send(message);
     } catch (e) {
-      if (this.turn === turn) throw e;
+      if (this.turn !== turn) return;
+      if (turn.stopRequested || e.message === "Cancelled") {
+        this.finishStopped(turn, calls, results);
+        return;
+      }
+      if (
+        e.message.startsWith("Paused ·") ||
+        e.message === "Action cancelled"
+      ) {
+        const stopped = calls.map(
+          (call, index) =>
+            results[index] || {
+              id: call.id,
+              name: "desktop",
+              response: { output: e.message },
+            },
+        );
+        for (const message of this.wire.results(stopped, null, true))
+          this.send(message);
+        turn.controller.abort();
+        this.turn = null;
+        clearTimeout(this.timer);
+        this.cancel();
+        this.done(e.message);
+        this.renewIfIdle();
+        return;
+      }
+      throw e;
     }
   }
   barge() {
     if (!this.turn) return;
+    this.releaseWaiters(this.turn);
     this.turn.controller.abort();
     this.turn = null;
     clearTimeout(this.timer);
@@ -544,6 +916,7 @@ class Gemini {
     this.done("Listening…");
   }
   interrupt() {
+    if (this.turn) this.releaseWaiters(this.turn);
     this.turn?.controller.abort();
     this.cancel();
     if (this.turn || this.speaking) {
@@ -568,11 +941,24 @@ class Gemini {
     this.finishConnect = null;
   }
   close() {
+    if (this.turn) this.releaseWaiters(this.turn);
     this.turn?.controller.abort();
     this.closed = true;
     this.turn = null;
     this.disconnect();
     this.handle = null;
+  }
+  releaseWaiters(turn) {
+    if (turn.speechCandidate) {
+      clearTimeout(turn.speechCandidate.timer);
+      turn.speechCandidate.resolve();
+      turn.speechCandidate = null;
+    }
+    if (turn.taskChoice) {
+      turn.taskChoice.resolve("ignore");
+      turn.taskChoice = null;
+      this.taskChoiceResolved?.();
+    }
   }
   fail(message) {
     if (this.closed) return;

@@ -18,8 +18,13 @@ const programs = {
   textedit: ["TextEdit", "notepad.exe"],
   notepad: ["TextEdit", "notepad.exe"],
 };
-const appNames = [...Object.keys(programs), ...folders];
-if (process.platform === "win32") appNames.push(...windowsApps);
+const appNames = [
+  ...new Set([
+    ...Object.keys(programs),
+    ...folders,
+    ...(process.platform === "win32" ? windowsApps : []),
+  ]),
+];
 // Names models often use for the same programs.
 const aliases = {
   safari: "browser",
@@ -245,7 +250,7 @@ const maxSteps = 8;
 const tool = {
   type: "function",
   name: "desktop",
-  description: `Perform 1–${maxSteps} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next batch.`,
+  description: `Perform one logical subtask per call using 1–${maxSteps} related ordered actions, including waits. All positions and dimensions use 0 to 1000 on each axis. Inspect the new screen before the next subtask.`,
   parameters: {
     type: "object",
     required: ["steps"],

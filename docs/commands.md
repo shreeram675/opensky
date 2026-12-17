@@ -24,6 +24,10 @@ open downloads
 
 Spoken English can include “Hey Opensky”, “Can you”, “Could you” and “please”. For example, try “Hey Opensky, can you open Chrome?” The greeting is optional. It won't turn the microphone on. For other languages, see the [exact local phrases](../app/phrases.json) or choose a [translated README](languages/README.md).
 
+For a task with several actions, describe the desired end state, such as **close all browser tabs**. Gemini Live first gives a concise numbered plan, then works through one subtask per desktop call, checks the fresh screen after each and continues until the task is complete. If it sends multiple calls together, Opensky runs none and asks the model to correct the batch. If an accessible save/discard prompt appears while closing, Opensky pauses for your choice instead of deciding for you.
+
+During Gemini Live, say **“stop”** or **“cancel”** to stop the current task while keeping the microphone session open. Say **“after this task, …”** to queue another request. To interrupt with a new task, say **“Opensky, …”**; choose **Stop current and switch**, **Queue after current task** or **Ignore and continue** in the control panel. Speech not addressed to Opensky is not interpreted as a task switch or queue request. The bar’s **Stop** button still ends live sharing.
+
 ## Save and replay a workflow
 
 Type each line separately in the bar. The first line saves the definition without running it. Bring the browser window you want to search to the front before running the second line.
@@ -143,14 +147,14 @@ Open a window with a visible Search button and type **point to the Search button
 With **Language** set to Automatic or Chinese, try **指出静音按钮** for a button named **静音**, or **指出靜音按鈕** for **靜音**. The name must match the button's accessibility label. If the local lookup fails, Ollama and Studio can return coordinates for a marker. Opensky rejects click instructions from these models for a pointing request.
 
 - **Mac** uses Accessibility. Make sure Opensky is enabled in **Privacy & Security → Accessibility**.
-- **Windows** uses the built-in Windows PowerShell and UI Automation. Restricted systems, elevated windows and slow applications can prevent a match.
+- **Windows** uses the built-in Windows PowerShell and UI Automation. Primary-taskbar controls use a separate taskbar-only scan; app controls remain scoped to the foreground window. Restricted systems, elevated windows and slow applications can prevent a match.
 - **Linux** uses AT-SPI on X11 at normal display scaling. It needs system Python 3 with the D-Bus and Xlib modules. On Debian or Ubuntu the packages are `python3-dbus` and `python3-xlib`. Hyprland keeps the existing screenshot and pointer path.
 
-When the model targets the center of a supported button in the active window, Opensky can invoke the button directly. By default it asks for approval first. The pointer stays where you left it. Changing windows or moving a control can cancel the action. This does not let Opensky drive an unrelated app in the background.
+When the model targets the center of a supported button in the active window, Opensky can invoke the button directly. By default it asks for approval first. The pointer stays where you left it. Changing windows or moving a control can cancel the action. Windows taskbar clicks are rechecked against the taskbar before the pointer acts. This does not let Opensky drive an unrelated app in the background.
 
 ### Reviewing an action
 
-If a review appears, check the proposed input and the active app. **Allow once** applies to that action alone. The keyboard shortcut on the panel works only while it is visible. **Cancel**, **Stop** or waiting for the panel to close cancels the proposed action. On desktops that support global shortcuts, **Esc** cancels too. After an uncertain native button press, Opensky stops to avoid clicking twice.
+If a review appears, check the proposed input and the active app. **Allow once** applies to that action alone. The keyboard shortcut on the panel works only while it is visible. **Cancel**, **Stop** or waiting for the panel to close cancels the proposed action. On desktops that support global shortcuts, **Esc** cancels too. After a target-change safety pause, Gemini Live keeps listening but abandons the action; it never retries stale coordinates. After an uncertain native button press, Opensky stops to avoid clicking twice.
 
 In **Settings → Preferences → Action approval**, the default is **Ask for every action**. With **Ask for clicks only**, the model can type, use shortcuts, record the screen and replace clipboard contents without asking. **Never ask** also lets it click. [Read the risks](../SECURITY.md) before reducing approval.
 
